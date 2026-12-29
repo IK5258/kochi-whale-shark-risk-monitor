@@ -37,9 +37,6 @@ def find_qboc_zip_candidates():
         html
     )
 
-    if not links:
-        raise RuntimeError("海上保安庁ページから qbocYYYYNNN.zip のリンクを見つけられませんでした。")
-
     records = []
 
     for href, year, number in links:
@@ -58,7 +55,45 @@ def find_qboc_zip_candidates():
         reverse=True
     )
 
+    # JCG moves the previous year into monthly archives before new issues
+    # become available. Only use the newest listed monthly archive as fallback.
+    months = {name: i for i, name in enumerate(
+        ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
+         "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"), 1)}
+    archives = []
+    for href, year, month in re.findall(
+        r'href=["\']([^"\']*qboc(\d{4})(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\.zip)["\']',
+        html, flags=re.I
+    ):
+        archives.append({
+            "url": urljoin(PAGE_URL, href),
+            "year": int(year),
+            "month": months[month.title()],
+            "file": f"qboc{year}{month.title()}.zip",
+        })
+    if archives:
+        latest_archive = max(archives, key=lambda x: (x["year"], x["month"]))
+        records.append(latest_archive)
+
+    if not records:
+        raise RuntimeError("海上保安庁ページからQBOC ZIPのリンクを見つけられませんでした。")
+
     return records
+
+
+def archive_latest_kuroshio_kml(zip_bytes, year):
+    """Return only the newest numbered black-current KML in a monthly ZIP."""
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as z:
+        candidates = []
+        for name in z.namelist():
+            normalized = name.replace("\\", "/")
+            match = re.search(r"(?:^|/)k/qboc(\d{4})(\d{3})k\.kml$", normalized, re.I)
+            if match and int(match[1]) == year:
+                candidates.append((int(match[2]), name))
+    if not candidates:
+        raise ValueError("月別ZIPに黒潮流軸KMLがありません")
+    number, name = max(candidates)
+    return number, name
 
 
 def download_latest_available_zip(candidates):
@@ -73,15 +108,26 @@ def download_latest_available_zip(candidates):
         try:
             zip_bytes = fetch_bytes(url, timeout=60)
 
-            if len(zip_bytes) < 1000:
-                errors.append((cand["file"], "too small"))
+            if len(zip_bytes) < 1000 or not zipfile.is_zipfile(io.BytesIO(zip_bytes)):
+                errors.append((cand["file"], "too small or invalid ZIP"))
                 continue
+
+            selected = dict(cand)
+            if "month" in cand:
+                number, name = archive_latest_kuroshio_kml(zip_bytes, cand["year"])
+                selected.update(number=number, kml_name=name, issue_file=f'qboc{cand["year"]}{number:03d}.zip')
+                if OUT_PATH.exists():
+                    previous = pd.read_csv(OUT_PATH, usecols=["source_file"], nrows=1)
+                    if not previous.empty:
+                        match = re.fullmatch(r"qboc(\d{4})(\d{3})\.zip", str(previous.iloc[0]["source_file"]))
+                        if match and (cand["year"], number) < (int(match[1]), int(match[2])):
+                            raise ValueError("月別ZIPの最新号が保存済み流軸データより古いため使用しません")
 
             raw_zip_path = RAW_DIR / cand["file"]
             raw_zip_path.write_bytes(zip_bytes)
 
             print("Downloaded:", raw_zip_path)
-            return cand, zip_bytes
+            return selected, zip_bytes
 
         except HTTPError as e:
             print("Skip:", cand["file"], "HTTP", e.code)
@@ -184,7 +230,10 @@ def main():
             )
         ]
 
-        if not kml_names:
+        if "kml_name" in latest:
+            # The monthly archive contains every issue; mixing them would distort distances.
+            kml_names = [latest["kml_name"]]
+        elif not kml_names:
             kml_names = [n for n in names if n.lower().endswith(".kml")]
 
         print("KML files used:")
@@ -199,7 +248,7 @@ def main():
                 all_coords.append({
                     "axis_lat": lat,
                     "axis_lon": lon,
-                    "source_file": latest["file"],
+                    "source_file": latest.get("issue_file", latest["file"]),
                     "source_url": latest["url"],
                     "kml_name": kml_name,
                     "downloaded_at_jst": datetime.now(
