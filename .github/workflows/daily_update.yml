@@ -50,7 +50,27 @@ jobs:
 
       - name: Install R packages
         run: |
-          Rscript -e 'install.packages(c("mgcv", "readr", "dplyr", "tibble"), repos="https://cloud.r-project.org")'
+          # Retry transient CRAN downloads using alternate mirrors, and fail
+          # immediately if any required package cannot actually be loaded.
+          for mirror in https://cloud.r-project.org https://cran.r-project.org https://packagemanager.posit.co/cran/latest; do
+            echo "Installing R dependencies from ${mirror}"
+            if CRAN_MIRROR="$mirror" Rscript -e '
+              options(timeout=300, repos=c(CRAN=Sys.getenv("CRAN_MIRROR")))
+              required <- c("generics", "mgcv", "readr", "dplyr", "tibble")
+              missing <- required[!vapply(required, requireNamespace, logical(1), quietly=TRUE)]
+              if (length(missing)) install.packages(missing)
+            ' && Rscript -e '
+              required <- c("generics", "mgcv", "readr", "dplyr", "tibble")
+              missing <- required[!vapply(required, requireNamespace, logical(1), quietly=TRUE)]
+              if (length(missing)) stop("Missing R packages: ", paste(missing, collapse=", "))
+              message("All required R packages are loadable.")
+            '; then
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "::error::Failed to install required R packages after three attempts."
+          exit 1
 
       - name: Make net master
         run: |
